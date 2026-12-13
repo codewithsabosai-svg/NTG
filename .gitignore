@@ -1,0 +1,8 @@
+# Secrets (GoModel API_KEY / MODEL / BASE_URL)
+.env
+.env.*
+!.env.example
+
+# Local tool state
+.claude/
+.claude-flow/
