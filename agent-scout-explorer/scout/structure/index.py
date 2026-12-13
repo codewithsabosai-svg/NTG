@@ -18,7 +18,7 @@ from .grammars import available, grammar_for, load
 from .resolve import Resolver
 from .schemas import (Call, DependencyEdge, FileStructure, Import, IndexStats, Location, StructureLimits, Symbol)
 
-CACHE_SCHEMA = 1
+CACHE_SCHEMA = 2
 
 
 def _fs_from_dict(d: dict) -> FileStructure:
@@ -100,7 +100,7 @@ class CodeIndex:
                 continue
             fp = loaded.fingerprint
             used.setdefault(g.key, {"origin": loaded.source.origin, "version": loaded.source.version,
-                                    "query": loaded.query_source, "files": 0})["files"] += 1
+                                    "queries": loaded.query_sources, "files": 0})["files"] += 1
             rv = self.fs.revalidate(f.path)
             if not rv.ok:
                 skipped[rv.reason] += 1
@@ -168,7 +168,13 @@ class CodeIndex:
                     self.calls_by_caller.setdefault(c.caller_id, []).append(c)
         resolver = Resolver({f.path for f in self.inventory.files}, self.manifests)
         # Resolution is recomputed over every file each build: a new file can resolve an old import.
-        self.edges = [resolver.resolve(i, st.language) for st in self.files.values() for i in st.imports]
+        self.edges = [resolver.resolve(i) for st in self.files.values() for i in st.imports]
+        self.provides: dict[str, set[str]] = {   # names a file defines at top level or imports (re-exports)
+            p: {x.name for x in st.symbols if x.parent_id is None} | {n for i in st.imports for n in i.names + i.aliases}
+            for p, st in self.files.items()}
+        self.files_in_dir: dict[str, list[str]] = {}
+        for p in self.files:
+            self.files_in_dir.setdefault(p.rsplit("/", 1)[0] if "/" in p else ".", []).append(p)
         self.out_edges: dict[str, list[DependencyEdge]] = {}
         self.in_edges: dict[str, list[DependencyEdge]] = {}
         for e in self.edges:
@@ -245,23 +251,33 @@ class CodeIndex:
     def dependencies(self, path: str) -> list[DependencyEdge]:
         return list(self.out_edges.get(path, []))
 
-    def dependents(self, path: str) -> list[DependencyEdge]:
-        """Edges into `path`, including package-directory edges (Go packages, Java wildcard imports)."""
+    def _reaches(self, e: DependencyEdge, path: str) -> bool:
+        """An edge reaches `path` if it targets it, or targets its directory and imports the whole directory
+        (no names) or a name that `path` defines or itself imports."""
+        if e.target == path:
+            return True
         parent = path.rsplit("/", 1)[0] if "/" in path else "."
-        out = self.in_edges.get(path, []) + [e for e in self.in_edges.get(parent, []) if parent != path]
+        return e.target == parent and parent != path and (not e.names or bool(set(e.names) & self.provides.get(path, set())))
+
+    def dependents(self, path: str) -> list[DependencyEdge]:
+        """Edges into `path`, including directory imports that reach it (see _reaches)."""
+        parent = path.rsplit("/", 1)[0] if "/" in path else "."
+        out = self.in_edges.get(path, []) + [e for e in self.in_edges.get(parent, []) if self._reaches(e, path)]
         return sorted(out, key=lambda e: (e.source, e.line))
 
-    BARRELS = ("__init__.py", "index.ts", "index.tsx", "index.js", "index.jsx", "index.mjs", "mod.rs", "lib.rs")
-
     def linked(self, src: str, dst: str) -> bool:
-        """Does `src` import `dst` (directly, or via `dst`'s package directory)?"""
-        parent = dst.rsplit("/", 1)[0] if "/" in dst else "."
-        return any(e.target in (dst, parent) for e in self.out_edges.get(src, []))
+        """Does `src` import `dst` (directly, or through a directory import that reaches it)?"""
+        return any(self._reaches(e, dst) for e in self.out_edges.get(src, []))
 
     def reexport_linked(self, src: str, dst: str) -> bool:
-        """`src` imports a barrel file (__init__.py, index.ts, mod.rs, ...) that imports `dst`: one hop only."""
-        return any(e.target and e.target.rsplit("/", 1)[-1] in self.BARRELS and self.linked(e.target, dst)
-                   for e in self.out_edges.get(src, []))
+        """One hop: `src` imports a file, or a file directly inside an imported directory, that imports `dst`."""
+        for e in self.out_edges.get(src, []):
+            if not e.target or e.target == src:
+                continue
+            via = [e.target] if e.target in self.files else self.files_in_dir.get(e.target, [])
+            if any(v != src and self.linked(v, dst) for v in via):
+                return True
+        return False
 
     def link_confidence(self, src: str, dst: str) -> str:
         if src == dst:
@@ -275,7 +291,7 @@ class CodeIndex:
         for e in self.edges:
             if e.kind == "internal":
                 edges[(e.source, e.target)] += 1
-            elif include_external and e.kind in ("external", "stdlib"):
+            elif include_external and e.kind == "external":
                 edges[(e.source, f"{e.kind}:{e.package}")] += 1
         nodes = sorted({n for pair in edges for n in pair})
         return {"nodes": nodes, "edges": [{"source": s, "target": t, "imports": n} for (s, t), n in sorted(edges.items())]}
@@ -283,7 +299,7 @@ class CodeIndex:
     def external_packages(self) -> list[dict[str, Any]]:
         agg: dict[tuple[str, str], dict] = {}
         for e in self.edges:
-            if e.kind in ("external", "stdlib"):
+            if e.kind == "external":
                 a = agg.setdefault((e.kind, e.package), {"package": e.package, "kind": e.kind, "declared": e.declared,
                                                           "importers": set()})
                 a["importers"].add(e.source)
@@ -328,15 +344,16 @@ class CodeIndex:
     def compact(self) -> dict[str, Any]:
         n = self.limits.compact_limit
         kinds = Counter(s.kind for s in self.by_id.values())
-        exported = [s for s in self.by_id.values() if s.exported and s.parent_id is None]
+        # public: exported, or no visibility syntax at all (exported=None); private (False) is left out
+        exported = [s for s in self.by_id.values() if s.exported is not False and s.parent_id is None]
         exported.sort(key=lambda s: (s.path, s.location.start_line))
         fan_in = Counter(e.target for e in self.edges if e.kind == "internal")
         ext = self.external_packages()
         return to_jsonable({
             "stats": self.stats,
             "symbols_by_kind": dict(sorted(kinds.items())),
-            "top_level_exports": [f"{s.kind} {s.qualified_name} ({s.path}:{s.location.start_line})" for s in exported[:n]],
-            "omitted_exports": max(0, len(exported) - n),
+            "top_level_public": [f"{s.kind} {s.qualified_name} ({s.path}:{s.location.start_line})" for s in exported[:n]],
+            "omitted_public": max(0, len(exported) - n),
             "most_imported_internal": [f"{t} <- {c} imports" for t, c in fan_in.most_common(n)],
             "external_packages": [f"{p['package']}{'' if p['declared'] in (True, None) else ' (undeclared)'}"
                                   for p in ext if p["kind"] == "external"][:n],

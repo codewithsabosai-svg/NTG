@@ -7,7 +7,7 @@ from typing import Any, Literal
 from ..schemas import FileVersion
 
 ParseStatus = Literal["ok", "partial", "too_large", "unsupported", "grammar_missing", "timeout", "failed", "unreadable"]
-EdgeKind = Literal["internal", "external", "stdlib", "unresolved"]
+EdgeKind = Literal["internal", "external", "unresolved"]   # standard libraries are external, undeclared
 
 
 @dataclass
@@ -58,6 +58,7 @@ class Import:
     aliases: list[str]
     line: int
     location: Location
+    anchor: str = ""                       # leading keyword segment (crate/self/super): resolve from the importer
 
 
 @dataclass
@@ -91,10 +92,11 @@ class DependencyEdge:
     module: str
     kind: EdgeKind
     target: str | None                     # internal: repo-relative file or package directory
-    package: str | None                    # external/stdlib: package or top-level module name
+    package: str | None                    # external: declared dependency, or the module's first segment
     line: int
-    method: str                            # how the resolution was made, e.g. python_module_path, js_relative, go_module, declared_dependency
+    method: str                            # relative | anchored | workspace_package | path_search | declared_dependency | not_in_repository
     declared: bool | None = None           # external: found in the nearest manifest's dependencies
+    names: list[str] = field(default_factory=list)  # imported names (decide which files a directory import reaches)
 
 
 @dataclass

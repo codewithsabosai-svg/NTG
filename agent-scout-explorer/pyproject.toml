@@ -7,6 +7,7 @@ dependencies = [
     "langgraph>=1.0",
     "pathspec>=0.12",
     "pygments>=2.17",   # language detection: lexer filename patterns, aliases, content scoring
+    "pydantic>=2",      # structured model outputs and tool argument schemas (scout.exploration)
 ]
 
 [project.optional-dependencies]
@@ -20,9 +21,13 @@ structure = [
 ]
 # Content-based detection for extensionless/ambiguous files (ONNX model, bundled, offline).
 detect = ["magika>=1.0"]
+# Sprint 7: expose the tools to other agents over MCP (stdio).
+mcp = ["mcp>=2.3"]
 
 [project.scripts]
 scout = "scout.__main__:main"
+scout-explore = "scout.exploration.__main__:main"
+scout-mcp = "scout.exploration.mcp_server:main"
 
 [build-system]
 requires = ["setuptools>=68"]

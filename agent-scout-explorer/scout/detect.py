@@ -213,7 +213,7 @@ class LanguageDetector:
         m = SHEBANG.match(head)
         if m:
             interp = re.sub(r"[\d.]+$", "", m.group(1).decode("ascii", "replace"))
-            lang = lookup(interp) or lookup({"node": "javascript", "deno": "typescript"}.get(interp, interp))
+            lang = lookup(interp)   # interpreters Pygments has no alias for (node, deno) fall through to Magika
             if lang:
                 return Detection(lang.name, lang.kind, "shebang")
         hit = self._classifier(head)

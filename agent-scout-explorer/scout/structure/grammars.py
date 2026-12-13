@@ -1,15 +1,11 @@
-"""Dynamic Tree-sitter grammar registry.
+"""Dynamic Tree-sitter grammar registry and query synthesis. No language is named anywhere.
 
-Grammars are discovered, never listed:
-  1. installed per-language packages (any `tree-sitter-<x>` distribution exposing language*() functions)
-  2. tree-sitter-language-pack (300+ bundled grammars, offline), when installed
-A detected language (Phase 1 name + Pygments aliases) is matched to a grammar by normalized alias.
+Grammars are discovered: installed `tree-sitter-<x>` packages (any distribution exposing language*() functions),
+then tree-sitter-language-pack. A detected language (Phase 1 name + aliases) matches a grammar by alias.
 
-Symbol queries, best first:
-  curated   hand-tuned overlay below (precise kinds, exports, imports) for a few languages
-  tags.scm  the grammar's own standard tags query (@definition.* / @reference.call), shipped with the grammar
-  none      the file is still parsed (errors, generic imports) but yields no symbols
-Imports: curated overlay, else generic extraction (extract.py) from import-like syntax nodes and require-style calls.
+Each grammar's query is generated from the grammar itself: its named node kinds are filtered by the naming
+conventions in conventions.py into bare-kind patterns; fields are read from matched nodes in extract.py.
+The grammar's own tags.scm, when shipped, is merged in as a second query for anything the conventions miss.
 """
 from __future__ import annotations
 
@@ -24,90 +20,10 @@ from pathlib import Path
 
 import tree_sitter as ts
 
-# ---------- curated overlays (optional precision; not a list of supported languages) ----------
-# Capture conventions: @definition.<kind> + @name (+ @receiver), @import + @import.module (+ .name/.alias), @call.name
-PY = r"""
-(class_definition name: (identifier) @name) @definition.class
-(function_definition name: (identifier) @name) @definition.function
-(import_statement name: (dotted_name) @import.module) @import
-(import_statement name: (aliased_import name: (dotted_name) @import.module alias: (identifier) @import.alias)) @import
-(import_from_statement module_name: (_) @import.module name: (dotted_name) @import.name) @import
-(import_from_statement module_name: (_) @import.module name: (aliased_import name: (dotted_name) @import.name alias: (identifier) @import.alias)) @import
-(import_from_statement module_name: (_) @import.module (wildcard_import)) @import
-(call function: (identifier) @call.name)
-(call function: (attribute attribute: (identifier) @call.name))
-"""
+from .conventions import (BINDING_WORDS, NOT_SYMBOL_WORDS, SCOPE_WORDS, is_call_kind, is_definition_kind,
+                          is_import_kind, symbol_kind, words)
 
-_JS_COMMON = r"""
-(function_declaration name: (identifier) @name) @definition.function
-(generator_function_declaration name: (identifier) @name) @definition.function
-(method_definition name: (property_identifier) @name) @definition.method
-(variable_declarator name: (identifier) @name value: [(arrow_function) (function_expression)]) @definition.function
-(import_statement source: (string (string_fragment) @import.module)) @import
-(import_statement (import_clause (identifier) @import.name) source: (string (string_fragment) @import.module)) @import
-(import_statement (import_clause (named_imports (import_specifier name: (_) @import.name))) source: (string (string_fragment) @import.module)) @import
-(import_statement (import_clause (namespace_import (identifier) @import.alias)) source: (string (string_fragment) @import.module)) @import
-(call_expression function: (identifier) @_req arguments: (arguments (string (string_fragment) @import.module)) (#eq? @_req "require")) @import
-(call_expression function: (identifier) @call.name)
-(call_expression function: (member_expression property: (property_identifier) @call.name))
-(new_expression constructor: (identifier) @call.name)
-"""
-
-JS = _JS_COMMON + r"""
-(class_declaration name: (identifier) @name) @definition.class
-"""
-
-TS = _JS_COMMON + r"""
-(class_declaration name: (type_identifier) @name) @definition.class
-(abstract_class_declaration name: (type_identifier) @name) @definition.class
-(interface_declaration name: (type_identifier) @name) @definition.interface
-(type_alias_declaration name: (type_identifier) @name) @definition.type
-(enum_declaration name: (identifier) @name) @definition.enum
-(abstract_method_signature name: (property_identifier) @name) @definition.method
-(method_signature name: (property_identifier) @name) @definition.method
-"""
-
-GO = r"""
-(function_declaration name: (identifier) @name) @definition.function
-(method_declaration receiver: (parameter_list (parameter_declaration type: [(type_identifier) @receiver (pointer_type (type_identifier) @receiver)])) name: (field_identifier) @name) @definition.method
-(type_spec name: (type_identifier) @name type: (struct_type)) @definition.struct
-(type_spec name: (type_identifier) @name type: (interface_type)) @definition.interface
-(type_spec name: (type_identifier) @name) @definition.type
-(import_spec path: (interpreted_string_literal) @import.module) @import
-(import_spec name: (package_identifier) @import.alias path: (interpreted_string_literal) @import.module) @import
-(call_expression function: (identifier) @call.name)
-(call_expression function: (selector_expression field: (field_identifier) @call.name))
-"""
-
-RUST = r"""
-(struct_item name: (type_identifier) @name) @definition.struct
-(enum_item name: (type_identifier) @name) @definition.enum
-(trait_item name: (type_identifier) @name) @definition.trait
-(type_item name: (type_identifier) @name) @definition.type
-(mod_item name: (identifier) @name) @definition.module
-(function_item name: (identifier) @name) @definition.function
-(trait_item body: (declaration_list (function_signature_item name: (identifier) @name) @definition.method))
-(impl_item type: [(type_identifier) @receiver (generic_type type: (type_identifier) @receiver)] body: (declaration_list (function_item name: (identifier) @name) @definition.method))
-(use_declaration argument: (_) @import.module) @import
-(call_expression function: (identifier) @call.name)
-(call_expression function: (scoped_identifier name: (identifier) @call.name))
-(call_expression function: (field_expression field: (field_identifier) @call.name))
-"""
-
-JAVA = r"""
-(class_declaration name: (identifier) @name) @definition.class
-(interface_declaration name: (identifier) @name) @definition.interface
-(enum_declaration name: (identifier) @name) @definition.enum
-(record_declaration name: (identifier) @name) @definition.class
-(method_declaration name: (identifier) @name) @definition.method
-(constructor_declaration name: (identifier) @name) @definition.method
-(import_declaration (scoped_identifier) @import.module) @import
-(method_invocation name: (identifier) @call.name)
-(object_creation_expression type: (type_identifier) @call.name)
-"""
-
-CURATED: dict[str, str] = {"python": PY, "javascript": JS, "typescript": TS, "tsx": TS, "go": GO, "rust": RUST,
-                           "java": JAVA}
+QUERY_VERSION = "synth-2"   # bump when synthesis rules change: cached extractions are re-parsed
 
 
 def norm(s: str) -> str:
@@ -165,10 +81,46 @@ def grammar_for(language: str | None, aliases: list[str] | tuple[str, ...] = ())
 class Loaded:
     source: Source
     language: ts.Language
-    query: ts.Query | None
-    query_source: str        # curated | tags.scm | none
-    curated_imports: bool
+    queries: list[ts.Query]  # synthesized first, then the grammar's tags.scm
+    query_sources: list[str]
+    has_export_syntax: bool  # the grammar has export nodes: definitions outside them are not exported
     fingerprint: str         # grammar version + query hash: cache entries from another extractor are re-parsed
+
+
+def synthesize(lang: ts.Language) -> str:
+    """One bare-kind pattern per node kind whose name marks it as a definition, binding, scope, call or import.
+    Fields (name, receiver, value, callee, ...) are read in Python: field patterns are not compiled because
+    the query compiler's impossible-pattern check can crash on some grammars."""
+    out: list[str] = []
+    for i in range(lang.node_kind_count):
+        if not lang.node_kind_is_named(i) or not lang.node_kind_is_visible(i):
+            continue
+        k = lang.node_kind_for_id(i)
+        w = words(k)
+        if is_definition_kind(k):
+            out.append(f"({k}) @definition.{symbol_kind(k)}")
+        elif w & BINDING_WORDS and not w & NOT_SYMBOL_WORDS:
+            out.append(f"({k}) @binding")
+        if w & SCOPE_WORDS:
+            out.append(f"({k}) @scope")
+        if is_call_kind(k):
+            out.append(f"({k}) @call")
+        if is_import_kind(k):
+            out.append(f"({k}) @import")
+    patterns = list(dict.fromkeys(out))
+    try:
+        ts.Query(lang, "\n".join(patterns))
+    except Exception:  # keep the patterns this grammar accepts (bare kinds compile safely one by one)
+        patterns = [p for p in patterns if _compiles(lang, p)]
+    return "\n".join(patterns)
+
+
+def _compiles(lang: ts.Language, pattern: str) -> bool:
+    try:
+        ts.Query(lang, pattern)
+        return True
+    except Exception:
+        return False
 
 
 def _tags_query(src: Source) -> str | None:
@@ -185,48 +137,45 @@ def _tags_query(src: Source) -> str | None:
     return None
 
 
-def _load_source(src: Source) -> Loaded | None:
+def _language(src: Source) -> ts.Language | None:
     try:
         if src.origin == "language-pack":
             import tree_sitter_language_pack as pack
-            lang = pack.get_language(src.key)
-        else:
-            lang = ts.Language(getattr(importlib.import_module(src.module), src.func)())
+            return pack.get_language(src.key)
+        return ts.Language(getattr(importlib.import_module(src.module), src.func)())
     except Exception:
         return None
-    query, qsrc, text = None, "none", ""
-    for kind in ("curated", "tags.scm"):
-        text_try = CURATED.get(src.key) if kind == "curated" else _tags_query(src)
-        if not text_try:
-            continue
-        try:
-            query, qsrc, text = ts.Query(lang, text_try), kind, text_try
-            break
-        except Exception:  # e.g. a tags.scm using a regex dialect py-tree-sitter rejects
-            continue
-    fp = f"{src.origin}:{src.version}:{qsrc}:{hashlib.sha1(text.encode()).hexdigest()[:10]}"
-    return Loaded(src, lang, query, qsrc, qsrc == "curated", fp)
 
 
 @lru_cache(maxsize=None)
 def load(key: str) -> Loaded | None:
-    """Load once. Takes the first source whose grammar yields a symbol query (a package without tags.scm
-    falls through to the pack's grammar+query); if none has a query, the first loadable grammar."""
-    fallback = None
+    """First loadable source for this grammar, with its synthesized + tags.scm queries. None if none loads."""
     for src in discover().get(norm(key), []):
-        loaded = _load_source(src)
-        if loaded and loaded.query is not None:
-            return loaded
-        fallback = fallback or loaded
-    return fallback
+        lang = _language(src)
+        if lang is None:
+            continue
+        queries, sources, texts = [], [], []
+        for name, q in (("synthesized", synthesize(lang)), ("tags.scm", _tags_query(src))):
+            if not q:
+                continue
+            try:
+                queries.append(ts.Query(lang, q))
+            except Exception:  # e.g. a tags.scm using a predicate dialect py-tree-sitter rejects
+                continue
+            sources.append(name)
+            texts.append(q)
+        has_export = any("export" in words(lang.node_kind_for_id(i)) for i in range(lang.node_kind_count)
+                         if lang.node_kind_is_named(i))
+        digest = hashlib.sha1("\0".join(texts).encode()).hexdigest()[:10]
+        return Loaded(src, lang, queries, sources, has_export, f"{src.origin}:{src.version}:{QUERY_VERSION}:{digest}")
+    return None
 
 
-def available() -> dict[str, int | list[str]]:
+def available() -> dict[str, int]:
     """Cheap capability summary (no grammar is loaded)."""
-    reg = discover()
-    origins: dict[str, int] = {}
-    for srcs in reg.values():
+    out: dict[str, int] = {"grammars": len(discover())}
+    for srcs in discover().values():
         for s in srcs:
             o = s.origin if s.origin == "language-pack" else "packages"
-            origins[o] = origins.get(o, 0) + 1
-    return {"grammars": len(reg), **origins, "curated_overlays": sorted(CURATED)}
+            out[o] = out.get(o, 0) + 1
+    return out

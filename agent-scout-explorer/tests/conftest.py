@@ -28,3 +28,9 @@ def snapshot(root: Path) -> dict:
 @pytest.fixture
 def tree(tmp_path):
     return lambda files: write_tree(tmp_path, files)
+
+
+@pytest.fixture
+def clean_llm_env(monkeypatch):
+    for k in ("BASE_URL", "API_KEY", "MODEL"):
+        monkeypatch.delenv(k, raising=False)

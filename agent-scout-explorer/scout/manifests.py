@@ -32,6 +32,27 @@ def _deps(*groups) -> list[str]:
     return sorted(n for n in names if n)
 
 
+def _specs(*groups) -> dict[str, str]:
+    """name -> version spec as written ("" when none), for pinning checks."""
+    out: dict[str, str] = {}
+    for g in groups:
+        if isinstance(g, dict):
+            for k, v in g.items():
+                out[k] = v if isinstance(v, str) else str(v.get("version", "")) if isinstance(v, dict) else ""
+        elif isinstance(g, list):
+            for x in g:
+                m = re.match(r"\s*([A-Za-z0-9_.\-@/]+)(?:\[[^\]]*\])?\s*(.*)", str(x))
+                if m and m.group(1):
+                    out[m.group(1)] = m.group(2).split(";", 1)[0].strip()
+    return dict(sorted(out.items()))
+
+
+def parse_requirements(text: str) -> dict:
+    lines = [ln.split(" #", 1)[0].strip() for ln in text.splitlines()]
+    reqs = [ln for ln in lines if ln and not ln.startswith(("#", "-", "git+", "http"))]
+    return {"dependencies": _deps(reqs), "dependency_specs": _specs(reqs)}
+
+
 def parse_package_json(text: str) -> dict:
     d = json.loads(text)
     ws = d.get("workspaces")
@@ -39,7 +60,8 @@ def parse_package_json(text: str) -> dict:
         ws = ws.get("packages")
     return {"name": d.get("name"), "version": d.get("version"), "private": d.get("private"),
             "workspaces": ws, "scripts": sorted((d.get("scripts") or {}).keys()),
-            "dependencies": _deps(d.get("dependencies"), d.get("devDependencies"), d.get("peerDependencies"))}
+            "dependencies": _deps(d.get("dependencies"), d.get("devDependencies"), d.get("peerDependencies")),
+            "dependency_specs": _specs(d.get("dependencies"), d.get("devDependencies"), d.get("peerDependencies"))}
 
 
 def parse_pyproject(text: str) -> dict:
@@ -50,7 +72,8 @@ def parse_pyproject(text: str) -> dict:
     return {"name": proj.get("name") or poetry.get("name"), "version": proj.get("version") or poetry.get("version"),
             "requires_python": proj.get("requires-python"), "build_backend": d.get("build-system", {}).get("build-backend"),
             "workspaces": tool.get("uv", {}).get("workspace", {}).get("members"),
-            "dependencies": _deps(proj.get("dependencies", []), *opt.values(), poetry.get("dependencies"))}
+            "dependencies": _deps(proj.get("dependencies", []), *opt.values(), poetry.get("dependencies")),
+            "dependency_specs": _specs(proj.get("dependencies", []), *opt.values(), poetry.get("dependencies"))}
 
 
 def parse_cargo(text: str) -> dict:
@@ -58,7 +81,8 @@ def parse_cargo(text: str) -> dict:
     pkg = d.get("package", {})
     return {"name": pkg.get("name"), "version": pkg.get("version"),
             "workspaces": d.get("workspace", {}).get("members"),
-            "dependencies": _deps(d.get("dependencies"), d.get("dev-dependencies"))}
+            "dependencies": _deps(d.get("dependencies"), d.get("dev-dependencies")),
+            "dependency_specs": _specs(d.get("dependencies"), d.get("dev-dependencies"))}
 
 
 def parse_go_mod(text: str) -> dict:
@@ -78,7 +102,8 @@ def parse_go_work(text: str) -> dict:
 
 def parse_composer(text: str) -> dict:
     d = json.loads(text)
-    return {"name": d.get("name"), "dependencies": _deps(d.get("require"), d.get("require-dev"))}
+    return {"name": d.get("name"), "dependencies": _deps(d.get("require"), d.get("require-dev")),
+            "dependency_specs": _specs(d.get("require"), d.get("require-dev"))}
 
 
 def parse_json_only(text: str) -> dict:
@@ -99,7 +124,7 @@ RULES: list[ManifestRule] = [
     # Python
     ManifestRule("pyproject.toml", "python", "dependency", parse_pyproject),
     ManifestRule("setup.py", "python", "build"), ManifestRule("setup.cfg", "python", "build"),
-    ManifestRule("requirements*.txt", "python", "dependency"), ManifestRule("pipfile", "python", "dependency"),
+    ManifestRule("requirements*.txt", "python", "dependency", parse_requirements), ManifestRule("pipfile", "python", "dependency"),
     ManifestRule("pipfile.lock", "python", "lockfile"), ManifestRule("poetry.lock", "python", "lockfile"),
     ManifestRule("uv.lock", "python", "lockfile"), ManifestRule("pdm.lock", "python", "lockfile"),
     ManifestRule("environment.yml", "python", "dependency"), ManifestRule("tox.ini", "python", "config"),

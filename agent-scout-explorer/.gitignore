@@ -17,7 +17,7 @@ htmlcov/
 .mypy_cache/
 .ruff_cache/
 
-# Secrets (GoModel API_KEY / MODEL / BASE_URL)
+# Secrets (.env holds API_KEY / MODEL / BASE_URL)
 .env
 .env.*
 !.env.example

@@ -56,7 +56,7 @@ def test_python_symbols_imports_calls(tmp_path):
         ("class", "Server.Config"), ("method", "Server.Config.load"), ("function", "main")]
     syms = {s.qualified_name: s for s in idx.outline("src/app/server.py")}
     assert syms["Server.start"].parent_id == syms["Server"].symbol_id
-    assert syms["Server"].exported and not syms["Server._stop"].exported
+    assert syms["Server"].exported is None and syms["Server._stop"].exported is False  # no export syntax: None
     assert syms["Server.start"].signature == "def start(self):"
     imps = {i.module: i for i in idx.files["src/app/server.py"].imports}
     assert imps["requests"].aliases == ["rq"] and imps[".util"].names == ["helper", "other"]
@@ -120,18 +120,18 @@ def test_go_rust_java_extraction(tmp_path):
     assert names(idx, "main.go") == [("struct", "S"), ("interface", "I"), ("method", "S.Start"), ("function", "main")]
     assert names(idx, "src/lib.rs") == [("struct", "Server"), ("trait", "H"), ("method", "H.h"),
                                         ("method", "Server.start"), ("function", "connect")]
-    assert [s.exported for s in idx.outline("src/lib.rs")] == [True, True, False, True, False]
+    assert [s.exported for s in idx.outline("src/lib.rs")] == [True, True, None, True, None]  # no `pub`: unknown, not private
     assert names(idx, "j/com/acme/Svc.java") == [("class", "Svc"), ("method", "Svc.Svc"), ("method", "Svc.run")]
     # dependency resolution per ecosystem
     assert (edge(idx, "main.go", "example.com/app/server").kind, edge(idx, "main.go", "example.com/app/server").target) \
         == ("internal", "server")
-    assert edge(idx, "main.go", "fmt").kind == "stdlib"
+    assert edge(idx, "main.go", "fmt").kind == "external"  # standard libraries: external, undeclared
     assert edge(idx, "src/lib.rs", "crate::db::Pool").target == "src/db.rs"
-    assert edge(idx, "src/lib.rs", "std::fmt").kind == "stdlib"
+    assert edge(idx, "src/lib.rs", "std::fmt").kind == "external"
     e = edge(idx, "src/lib.rs", "serde::Serialize")
     assert (e.kind, e.package, e.declared) == ("external", "serde", True)
     assert edge(idx, "j/com/acme/Svc.java", "com.acme.db.Repo").target == "j/com/acme/db/Repo.java"
-    assert edge(idx, "j/com/acme/Svc.java", "java.util.List").kind == "stdlib"
+    assert edge(idx, "j/com/acme/Svc.java", "java.util.List").kind == "external"
     assert [d.source for d in idx.dependents("server/s.go")] == ["main.go"]  # package-directory edge
 
 
@@ -178,19 +178,19 @@ def test_symbol_lookup(tmp_path):
 def test_python_dependency_resolution(tmp_path):
     idx = build(tmp_path, PY_APP)
     e = {i.module: i for i in idx.dependencies("src/app/server.py")}
-    assert (e["os"].kind, e["os"].package) == ("stdlib", "os")
+    assert (e["os"].kind, e["os"].package, e["os"].declared) == ("external", "os", False)
     assert (e["requests"].kind, e["requests"].declared) == ("external", True)
     assert (e["yaml"].kind, e["yaml"].declared) == ("external", False)  # PyYAML: import name differs (documented)
     assert (e["numpy"].kind, e["numpy"].declared) == ("external", False)
     assert e[".util"].target == "src/app/util.py" and e["."].target == "src/app/util.py"
     assert e["app.models.user"].target == "src/app/models/user.py"  # src-layout root
     assert e[".missing"].kind == "unresolved"
-    assert edge(idx, "scripts/run.py", "app").target == "src/app/__init__.py"
+    assert edge(idx, "scripts/run.py", "app").target == "src/app"  # package directory
     assert {d.source for d in idx.dependents("src/app/util.py")} == {"src/app/server.py"}
     g = idx.dependency_graph()
     assert {"source": "src/app/server.py", "target": "src/app/util.py", "imports": 2} in g["edges"]
     ext = {p["package"]: p for p in idx.external_packages()}
-    assert ext["requests"]["importers"] == ["src/app/server.py"] and ext["os"]["kind"] == "stdlib"
+    assert ext["requests"]["importers"] == ["src/app/server.py"] and ext["os"]["kind"] == "external"
 
 
 def test_js_dependency_resolution(tmp_path):
@@ -210,10 +210,10 @@ def test_js_dependency_resolution(tmp_path):
     assert (e["@acme/ui"].kind, e["@acme/ui"].target) == ("internal", "packages/ui")
     assert e["@acme/ui/theme"].target == "packages/ui/theme.ts"
     assert e["./lib/helpers.js"].target == "app/lib/helpers.ts"  # TS ".js" specifier -> .ts source
-    assert e["./config"].target == "app/config/index.ts"
-    assert e["node:fs"].kind == "stdlib" and e["path"].kind == "stdlib"
+    assert e["./config"].target == "app/config"  # a directory import targets the directory
+    assert e["node:fs"].kind == "external" and e["path"].kind == "external"
     assert (e["lodash"].kind, e["lodash"].declared) == ("external", False)
-    assert e["../../outside"].method == "js_relative_outside_repo" and e["./gone"].kind == "unresolved"
+    assert e["../../outside"].method == "relative_outside_repo" and e["./gone"].kind == "unresolved"
 
 
 def test_callers_and_callees(tmp_path):
@@ -303,10 +303,10 @@ def test_references_filter_comments_strings_and_link(tmp_path):
     r = idx.find_references(symbol_id=server.symbol_id)
     got = {(x.path, x.line, x.kind, x.confidence) for x in r.references}
     assert ("src/app/__init__.py", 1, "import", "import_linked") in got
-    assert ("scripts/run.py", 1, "import", "reexport_linked") in got
-    assert ("scripts/run.py", 3, "call", "reexport_linked") in got
+    assert ("scripts/run.py", 1, "import", "import_linked") in got
+    assert ("scripts/run.py", 3, "call", "import_linked")  # `from app import Server` reaches src/app in got
     assert ("src/app/server.py", 23, "call", "same_file") in got
-    assert ("other/x.py", 1, "identifier", "name_only") in got
+    assert ("other/x.py", 1, "definition", "name_only")  # tags.scm: module constant in got
     assert ("README.md", 1, "identifier", "textual") in got
     assert r.excluded == {"comment": 2, "self_definition": 1, "string": 1}
     assert r.search_status == "ok" and not r.truncated
@@ -362,7 +362,7 @@ def test_compact_is_bounded_and_json(tmp_path):
                 limits=StructureLimits(compact_limit=5))
     c = idx.compact()
     json.dumps(c)
-    assert len(c["top_level_exports"]) == 5 and c["omitted_exports"] == 55
+    assert len(c["top_level_public"]) == 5 and c["omitted_public"] == 55
     assert c["symbols_by_kind"] == {"function": 60} and c["external_packages"] == ["requests (undeclared)"]
 
 
@@ -393,7 +393,7 @@ def test_tags_scm_languages_symbols_imports_exports(tmp_path):
         "lib/tax.rb": "def rate; end\n",
     })
     used = idx.stats.grammars["used"]
-    assert {used[k]["query"] for k in used} <= {"tags.scm", "curated"} and len(used) == 3
+    assert all(set(used[k]["queries"]) <= {"synthesized", "tags.scm"} for k in used) and len(used) == 3
     cs = {s.qualified_name: s for s in idx.outline("src/Svc.cs")}
     assert cs["App.Svc"].kind == "class" and cs["App.Svc"].exported is True
     assert cs["App.Svc.Helper"].kind == "method" and cs["App.Svc.Helper"].exported is False
@@ -402,9 +402,21 @@ def test_tags_scm_languages_symbols_imports_exports(tmp_path):
     deps = {(e.source, e.module): (e.kind, e.target) for e in idx.edges}
     assert deps[("src/main.cpp", "util/math.h")] == ("internal", "src/util/math.h")  # generic path resolution
     assert deps[("lib/billing.rb", "./tax")] == ("internal", "lib/tax.rb")            # extension-less stem
-    assert deps[("src/main.cpp", "vector")][0] == "unresolved"                         # never guessed
+    assert deps[("src/main.cpp", "vector")] == ("external", None)                     # not in repo: external, no target guessed
 
 
 def test_non_programming_files_not_indexed(tmp_path):
     idx = build(tmp_path, {"a.py": "def f(): pass\n", "c.yaml": "a: 1\n", "r.md": "# t\n", "d.json": "{}"})
     assert set(idx.files) == {"a.py"}
+
+
+def test_bare_module_names_never_resolve_to_same_named_files(tmp_path):
+    # real-repository defect (pydantic): typing.py / v1/json.py shims captured stdlib and third-party imports
+    idx = build(tmp_path, {"typing.py": "x = 1\n", "v1/json.py": "y = 1\n", "v1/fields.py": "import json\nfrom typing import Any\n",
+                           "core/main.py": "import typing\nimport json\nimport app\nfrom v1 import fields\n",
+                           "src/app/__init__.py": "z = 1\n"})
+    e = {i.module: i for i in idx.dependencies("core/main.py")}
+    assert e["typing"].kind == "external" and e["json"].kind == "external"
+    assert e["app"].target == "src/app"                        # a package directory still resolves
+    assert e["v1"].target in ("v1", "v1/fields.py")
+    assert {x.module: x.kind for x in idx.dependencies("v1/fields.py")} == {"json": "external", "typing": "external"}

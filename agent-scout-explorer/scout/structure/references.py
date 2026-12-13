@@ -6,34 +6,38 @@ from collections import Counter
 
 from ..repo_fs import BoundaryError
 from ..retrieval import FileFilter, SearchRequest
+from .conventions import (CODE_IN_STRING_WORDS, MEMBER_FIELDS, callee, is_call_kind, is_import_kind, is_string,
+                          words)
 from .extract import parse
 from .grammars import grammar_for, load
 from .schemas import Reference, ReferenceResult
 
 IDENT = re.compile(r"^[A-Za-z_$][\w$]*$")
-STRING_TYPES = {"string", "string_content", "string_fragment", "template_string", "interpreted_string_literal",
-                "raw_string_literal", "string_literal", "char_literal", "character_literal", "text_block",
-                "escape_sequence"}
-CODE_IN_STRING = {"template_substitution", "interpolation", "format_expression"}  # `${x}` / f"{x}" are code
-IMPORT_TYPES = {"import_statement", "import_from_statement", "import_declaration", "import_spec",
-                "use_declaration", "import_clause"}
-CALL_TYPES = {"call": "function", "call_expression": "function", "new_expression": "constructor",
-              "method_invocation": "name", "object_creation_expression": "type"}
-MEMBER_TYPES = {"attribute", "member_expression", "selector_expression", "field_expression", "scoped_identifier",
-                "field_access"}
 
 
 def comment_or_string(node) -> str | None:
     p = node
     while p is not None:
-        if "comment" in p.type:
+        w = words(p.type)
+        if "comment" in w:
             return "comment"
-        if p.type in CODE_IN_STRING:
+        if w & CODE_IN_STRING_WORDS:
             return None
-        if p.type in STRING_TYPES:
+        if is_string(p):
             return "string"
         p = p.parent
     return None
+
+
+def _same(a, b) -> bool:
+    return a is not None and b is not None and a.start_byte == b.start_byte and a.end_byte == b.end_byte
+
+
+def _member_rhs(cur) -> bool:
+    """`cur` is the property/attribute/field side of its parent (obj.cur), not the object."""
+    p = cur.parent
+    return p is not None and not is_call_kind(p.type) and any(_same(p.child_by_field_name(f), cur)
+                                                            for f in MEMBER_FIELDS + ("name",))
 
 
 def classify(node, def_starts: set[int]) -> str:
@@ -45,29 +49,28 @@ def classify(node, def_starts: set[int]) -> str:
         return "definition"
     a = node.parent
     while a is not None:
-        if a.type in IMPORT_TYPES:
+        if is_import_kind(a.type):
             return "import"
-        if a.type in CALL_TYPES or a.type.endswith("_statement") or a.type.endswith("_declaration") \
-                or a.type in ("block", "module", "program", "source_file"):
+        w = words(a.type)
+        if is_call_kind(a.type) or w & {"statement", "declaration", "block"} or a.parent is None:
             break
         a = a.parent
-    # climb member chains while we are their right-hand (property/field/attribute) side
-    cur, par = node, node.parent
-    while par is not None and par.type in MEMBER_TYPES and cur.start_byte != par.start_byte:
-        cur, par = par, par.parent
-    if par is not None and par.type in CALL_TYPES:
-        callee = par.child_by_field_name(CALL_TYPES[par.type])
-        if callee is not None and callee.start_byte == cur.start_byte and callee.end_byte == cur.end_byte:
-            return "call"
+    cur = node                     # climb member chains while we are their right-hand side
+    while _member_rhs(cur):
+        cur = cur.parent
+    par = cur.parent
+    if par is not None and is_call_kind(par.type) and _same(callee(par), cur):
+        return "call"
     if "type" in node.type:
         return "type"
-    if node.parent is not None and node.parent.type in MEMBER_TYPES and node.start_byte != node.parent.start_byte:
+    if node.parent is not None and any(_same(node.parent.child_by_field_name(f), node) for f in MEMBER_FIELDS):
         return "attribute"
     return "identifier"
 
 
 def find_references(index, retrieval, name: str | None = None, symbol_id: str | None = None,
-                    include_definitions: bool = True, budget=None) -> ReferenceResult:
+                    include_definitions: bool = True, budget=None, filters: FileFilter | None = None) -> ReferenceResult:
+    """`filters` bounds the candidate search (e.g. a mission scope); default: the whole inventory."""
     sym = index.symbol(symbol_id) if symbol_id else None
     if symbol_id and sym is None:
         raise KeyError(f"unknown symbol {symbol_id}")
@@ -76,7 +79,7 @@ def find_references(index, retrieval, name: str | None = None, symbol_id: str | 
         raise ValueError(f"not an identifier: {name!r}")
     word = re.fullmatch(r"\w+", name) is not None
     req = SearchRequest([rf"\b{name}\b" if word else name], mode="regex" if word else "literal",
-                        filters=FileFilter(), max_returned_matches=index.limits.max_references)
+                        filters=filters or FileFilter(), max_returned_matches=index.limits.max_references)
     res = retrieval.search(req, budget)
     by_file = index.languages.by_file if index.languages else {}
     aliases = index.languages.aliases if index.languages else {}
